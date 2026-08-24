@@ -174,3 +174,71 @@ func TestContextCancellationPropagates(t *testing.T) {
 		t.Fatal("cancelled context succeeded")
 	}
 }
+
+func TestDeactivateRevokesAllSessions(t *testing.T) {
+	s := setup(t)
+	device1, err := s.auth.Login(s.ctx, "planner@example.com", "summer-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	device2, err := s.auth.Login(s.ctx, "planner@example.com", "summer-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device1.Token == device2.Token {
+		t.Fatal("expected distinct tokens per device")
+	}
+	if _, err := s.auth.Authenticate(s.ctx, device1.Token); err != nil {
+		t.Fatalf("device1 token invalid before deactivate: %v", err)
+	}
+	result, err := s.auth.Deactivate(s.ctx, device1.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RevokedSessions != 2 {
+		t.Fatalf("revoked=%d want 2", result.RevokedSessions)
+	}
+	for _, tok := range []string{device1.Token, device2.Token} {
+		if _, err := s.auth.Authenticate(s.ctx, tok); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("stale token still valid: %v", err)
+		}
+	}
+	u, err := s.auth.Users.FindByID(s.ctx, device1.User.ID)
+	if err != nil || u.Active {
+		t.Fatalf("user still active: u=%+v err=%v", u, err)
+	}
+	if _, err := s.auth.Login(s.ctx, "planner@example.com", "summer-pass"); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("deactivated user can still login: %v", err)
+	}
+}
+
+func TestDeactivateLeavesNoPartialState(t *testing.T) {
+	s := setup(t)
+	if _, err := s.auth.Login(s.ctx, "planner@example.com", "summer-pass"); err != nil {
+		t.Fatal(err)
+	}
+	device1, err := s.auth.Login(s.ctx, "planner@example.com", "summer-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.auth.Deactivate(s.ctx, device1.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		active    int
+		revoked   int
+		unrevoked int
+	)
+	_ = s.auth.Users.DB.QueryRowContext(s.ctx, "SELECT active FROM users WHERE id=?", device1.User.ID).Scan(&active)
+	_ = s.auth.Users.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM sessions WHERE user_id=? AND revoked_at IS NOT NULL", device1.User.ID).Scan(&revoked)
+	_ = s.auth.Users.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM sessions WHERE user_id=? AND revoked_at IS NULL", device1.User.ID).Scan(&unrevoked)
+	if active != 0 {
+		t.Fatalf("user not marked inactive: active=%d", active)
+	}
+	if revoked != 2 {
+		t.Fatalf("revoked sessions=%d want 2", revoked)
+	}
+	if unrevoked != 0 {
+		t.Fatalf("left %d sessions still active", unrevoked)
+	}
+}

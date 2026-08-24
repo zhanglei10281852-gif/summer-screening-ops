@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"github.com/zhanglei10281852-gif/summer-screening-ops/internal/domain"
 	"github.com/zhanglei10281852-gif/summer-screening-ops/internal/identity"
@@ -41,14 +42,39 @@ func (s AuthService) Authenticate(ctx context.Context, token string) (domain.Use
 	if err != nil {
 		return domain.User{}, err
 	}
-	return s.Users.FindByID(ctx, session.UserID)
+	u, err := s.Users.FindByID(ctx, session.UserID)
+	if err != nil {
+		return domain.User{}, err
+	}
+	if !u.Active {
+		return domain.User{}, domain.ErrUnauthorized
+	}
+	return u, nil
 }
 func (s AuthService) Logout(ctx context.Context, token string) error {
 	return s.Sessions.Revoke(ctx, identity.TokenHash(token), time.Now().UTC())
 }
-func (s AuthService) Deactivate(ctx context.Context, userID string) error {
-	if err := s.Users.SetActive(ctx, userID, false); err != nil {
-		return fmt.Errorf("deactivate user: %w", err)
+func (s AuthService) Deactivate(ctx context.Context, userID string) (DeactivateResult, error) {
+	now := time.Now().UTC()
+	var revoked int64
+	err := repository.WithTransaction(ctx, s.Users.DB, func(tx *sql.Tx) error {
+		if err := s.Users.SetActiveTx(ctx, tx, userID, false); err != nil {
+			return fmt.Errorf("deactivate user: %w", err)
+		}
+		n, err := s.Sessions.RevokeForUserTx(ctx, tx, userID, now)
+		if err != nil {
+			return fmt.Errorf("revoke sessions: %w", err)
+		}
+		revoked = n
+		return nil
+	})
+	if err != nil {
+		return DeactivateResult{}, err
 	}
-	return nil
+	return DeactivateResult{RevokedSessions: revoked}, nil
+}
+
+// DeactivateResult summarizes a deactivation, including how many live sessions were revoked.
+type DeactivateResult struct {
+	RevokedSessions int64
 }

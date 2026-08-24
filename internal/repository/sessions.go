@@ -47,6 +47,21 @@ func (r SessionRepo) Revoke(ctx context.Context, tokenHash string, now time.Time
 	_, err := r.DB.ExecContext(ctx, "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL", now.UTC().Format(time.RFC3339), tokenHash)
 	return err
 }
+func (r SessionRepo) RevokeForUser(ctx context.Context, userID string, now time.Time) (int64, error) {
+	return revokeForUser(ctx, r.DB, userID, now)
+}
+
+func (r SessionRepo) RevokeForUserTx(ctx context.Context, tx *sql.Tx, userID string, now time.Time) (int64, error) {
+	return revokeForUser(ctx, tx, userID, now)
+}
+
+func revokeForUser(ctx context.Context, q execCtx, userID string, now time.Time) (int64, error) {
+	res, err := q.ExecContext(ctx, "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", now.UTC().Format(time.RFC3339), userID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
 func (r SessionRepo) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
 	res, err := r.DB.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at<? OR revoked_at<?", now.UTC().Format(time.RFC3339), now.Add(-24*time.Hour).UTC().Format(time.RFC3339))
 	if err != nil {

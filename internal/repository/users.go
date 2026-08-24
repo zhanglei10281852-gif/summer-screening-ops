@@ -41,12 +41,24 @@ func (r UserRepo) FindByID(ctx context.Context, id string) (domain.User, error) 
 	u.CreatedAt, err = time.Parse(time.RFC3339, created)
 	return u, err
 }
+type execCtx interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func (r UserRepo) SetActive(ctx context.Context, id string, active bool) error {
+	return setActive(ctx, r.DB, id, active)
+}
+
+func (r UserRepo) SetActiveTx(ctx context.Context, tx *sql.Tx, id string, active bool) error {
+	return setActive(ctx, tx, id, active)
+}
+
+func setActive(ctx context.Context, q execCtx, id string, active bool) error {
 	value := 0
 	if active {
 		value = 1
 	}
-	_, err := r.DB.ExecContext(ctx, "UPDATE users SET active=? WHERE id=?", value, id)
+	_, err := q.ExecContext(ctx, "UPDATE users SET active=? WHERE id=?", value, id)
 	return err
 }
 func (r UserRepo) EnsureDefaults(ctx context.Context, passwordHash string) error {

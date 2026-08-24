@@ -20,6 +20,13 @@ func withTransaction(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) er
 	}
 	return nil
 }
+
+// WithTransaction runs fn inside a single database transaction. If fn returns an
+// error the transaction is rolled back; otherwise it is committed. It lets the
+// service layer coordinate writes across several repositories atomically.
+func WithTransaction(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	return withTransaction(ctx, db, fn)
+}
 func execTransaction(ctx context.Context, db *sql.DB, statements ...string) error {
 	return withTransaction(ctx, db, func(tx *sql.Tx) error {
 		for _, statement := range statements {

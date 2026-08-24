@@ -97,11 +97,12 @@ func (s *Server) deactivate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.Auth.Deactivate(r.Context(), u.ID); err != nil {
+	result, err := s.Auth.Deactivate(r.Context(), u.ID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deactivated"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deactivated", "revoked_sessions": result.RevokedSessions})
 }
 func (s *Server) films(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {

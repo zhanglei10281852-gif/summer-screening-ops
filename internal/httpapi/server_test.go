@@ -105,6 +105,40 @@ func TestAuthFailures(t *testing.T) {
 		t.Fatalf("missing auth=%d", rec.Code)
 	}
 }
+
+func TestDeactivateInvalidatesAllSessions(t *testing.T) {
+	f := newAPI(t)
+	device1 := loginHTTP(t, f.handler)
+	device2 := loginHTTP(t, f.handler)
+	if device1 == device2 {
+		t.Fatal("expected distinct tokens per device")
+	}
+	if rec := request(t, f.handler, "GET", "/v1/films?limit=10", nil, device1); rec.Code != 200 {
+		t.Fatalf("device1 films before deactivate=%d", rec.Code)
+	}
+	if rec := request(t, f.handler, "GET", "/v1/plans?limit=10", nil, device2); rec.Code != 200 {
+		t.Fatalf("device2 plans before deactivate=%d", rec.Code)
+	}
+	rec := request(t, f.handler, "POST", "/v1/auth/deactivate", nil, device1)
+	if rec.Code != 200 {
+		t.Fatalf("deactivate=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for i, tok := range []string{device1, device2} {
+		if rec := request(t, f.handler, "GET", "/v1/films?limit=10", nil, tok); rec.Code != 401 {
+			t.Fatalf("device%d films after deactivate=%d", i+1, rec.Code)
+		}
+		if rec := request(t, f.handler, "GET", "/v1/plans?limit=10", nil, tok); rec.Code != 401 {
+			t.Fatalf("device%d plans after deactivate=%d", i+1, rec.Code)
+		}
+	}
+	var unrevoked int
+	if err := f.database.SQL.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL").Scan(&unrevoked); err != nil {
+		t.Fatal(err)
+	}
+	if unrevoked != 0 {
+		t.Fatalf("left %d sessions active in DB", unrevoked)
+	}
+}
 func TestCreateFilmAndList(t *testing.T) {
 	f := newAPI(t)
 	token := loginHTTP(t, f.handler)
