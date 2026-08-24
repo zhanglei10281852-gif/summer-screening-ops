@@ -43,6 +43,27 @@ func TestProcessMalformedPayload(t *testing.T) {
 		t.Fatal("malformed payload accepted")
 	}
 }
+func TestTickPanickingHandlerRecordedAsFailure(t *testing.T) {
+	w, ctx, database := workerFixture(t)
+	w.Handlers = HandlerRegistry{"delivery.sync": func(context.Context, domain.Job) error { panic("sdk blew up") }}
+	now := time.Now().UTC()
+	if _, err := database.SQL.ExecContext(ctx, "INSERT INTO outbox_jobs(id,kind,payload_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", "job-panic", "delivery.sync", "{}", "pending", now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// A panicking handler must not crash the worker goroutine: tick should
+	// return normally and mark the job as a (retryable) failure.
+	w.tick(ctx, now)
+	var status, lastError string
+	if err := database.SQL.QueryRowContext(ctx, "SELECT status,last_error FROM outbox_jobs WHERE id=?", "job-panic").Scan(&status, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" {
+		t.Fatalf("expected retryable pending, got status=%q", status)
+	}
+	if lastError == "" {
+		t.Fatal("panic not recorded as last_error")
+	}
+}
 func TestRunStopsOnContext(t *testing.T) {
 	w, ctx, _ := workerFixture(t)
 	ctx, cancel := context.WithCancel(ctx)
