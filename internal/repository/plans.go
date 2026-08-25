@@ -91,7 +91,7 @@ func (r PlanRepo) Transition(ctx context.Context, id string, from, to domain.Pla
 		return domain.ReleasePlan{}, err
 	}
 	defer tx.Rollback()
-	res, now, err := r.persistTransition(ctx, id, from, to, reviewerID, version)
+	res, now, err := r.persistTransition(ctx, tx, id, from, to, reviewerID, version)
 	if err != nil {
 		return domain.ReleasePlan{}, err
 	}
@@ -117,9 +117,11 @@ func (r PlanRepo) Transition(ctx context.Context, id string, from, to domain.Pla
 	return p, nil
 }
 
-func (r PlanRepo) persistTransition(ctx context.Context, id string, from, to domain.PlanStatus, reviewerID string, version int) (sql.Result, string, error) {
+func (r PlanRepo) persistTransition(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, id string, from, to domain.PlanStatus, reviewerID string, version int) (sql.Result, string, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
-	result, err := r.DB.ExecContext(ctx, "UPDATE release_plans SET status=?,reviewed_by=?,version=version+1,updated_at=? WHERE id=? AND status=? AND version=?", to, reviewerID, now, id, from, version)
+	result, err := q.ExecContext(ctx, "UPDATE release_plans SET status=?,reviewed_by=?,version=version+1,updated_at=? WHERE id=? AND status=? AND version=?", to, reviewerID, now, id, from, version)
 	if err != nil {
 		return nil, now, err
 	}

@@ -144,6 +144,34 @@ func TestPlanTransitionAndOptimisticConflict(t *testing.T) {
 		t.Fatalf("approved=%+v err=%v", approved, err)
 	}
 }
+
+// TestPlanTransitionAuditFailureRollsBackPlan guards the failure path in which the
+// audit store rejects the write after the plan UPDATE. The plan status, version and
+// reviewed_by must all remain at their pre-submission state so a later submission is
+// not silently advanced past the audit boundary.
+func TestPlanTransitionAuditFailureRollsBackPlan(t *testing.T) {
+	f := newFixture(t)
+	p := samplePlan(t, f)
+
+	// Drop the audit_events table so the audit INSERT inside Transition fails while
+	// the plan UPDATE would otherwise succeed. This reproduces the reported path:
+	// audit storage rejects the write, but the plan was already advanced.
+	if _, err := f.database.SQL.ExecContext(f.ctx, "DROP TABLE audit_events"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.plans.Transition(f.ctx, p.ID, domain.PlanDraft, domain.PlanSubmitted, "user-planner", 1, "req-1"); err == nil {
+		t.Fatal("expected audit failure to surface as error")
+	}
+
+	got, err := f.plans.Get(f.ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.PlanDraft || got.Version != 1 || got.ReviewedBy != "" {
+		t.Fatalf("plan mutated despite audit failure: %+v", got)
+	}
+}
 func TestPlanListFilter(t *testing.T) {
 	f := newFixture(t)
 	samplePlan(t, f)
