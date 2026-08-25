@@ -18,6 +18,19 @@ type PlanService struct {
 }
 
 func (s PlanService) Create(ctx context.Context, actorID, requestID string, in domain.CreatePlanInput) (domain.ReleasePlan, error) {
+	p, err := s.buildPlan(ctx, actorID, in)
+	if err != nil {
+		return domain.ReleasePlan{}, err
+	}
+	if err := s.Plans.CreateWithRelations(ctx, p, actorID, requestID); err != nil {
+		return domain.ReleasePlan{}, fmt.Errorf("create plan: %w", err)
+	}
+	return p, nil
+}
+// buildPlan validates a single input and assembles the corresponding release
+// plan (with windows) without persisting anything. It is reused by the batch
+// path so that every item can be validated before the batch transaction opens.
+func (s PlanService) buildPlan(ctx context.Context, actorID string, in domain.CreatePlanInput) (domain.ReleasePlan, error) {
 	if in.FilmID == "" || in.TerritoryID == "" || in.PartnerID == "" || in.IdempotencyKey == "" {
 		return domain.ReleasePlan{}, domain.ErrValidation
 	}
@@ -41,22 +54,25 @@ func (s PlanService) Create(ctx context.Context, actorID, requestID string, in d
 		}
 		p.Windows = append(p.Windows, domain.Window{ID: fmt.Sprintf("window-%d-%d", now.UnixNano(), i), PlanID: p.ID, Channel: w.Channel, StartsAt: start, EndsAt: end, Capacity: w.Capacity, State: "reserved", CreatedAt: now})
 	}
-	if err := s.Plans.CreateWithRelations(ctx, p, actorID, requestID); err != nil {
-		return domain.ReleasePlan{}, fmt.Errorf("create plan: %w", err)
-	}
 	return p, nil
 }
 func (s PlanService) CreateBatch(ctx context.Context, actorID, requestID string, inputs []domain.CreatePlanInput) ([]domain.ReleasePlan, error) {
 	if len(inputs) == 0 {
 		return nil, domain.ErrValidation
 	}
+	// Build and validate every plan before opening the transaction, so a later
+	// invalid item cannot leave earlier committed plans behind. The whole batch
+	// is then persisted in a single all-or-nothing transaction.
 	plans := make([]domain.ReleasePlan, 0, len(inputs))
 	for index, input := range inputs {
-		plan, err := s.Create(ctx, actorID, fmt.Sprintf("%s-%d", requestID, index), input)
+		p, err := s.buildPlan(ctx, actorID, input)
 		if err != nil {
 			return nil, fmt.Errorf("create batch item %d: %w", index, err)
 		}
-		plans = append(plans, plan)
+		plans = append(plans, p)
+	}
+	if err := s.Plans.CreateBatchWithRelations(ctx, plans, actorID, requestID); err != nil {
+		return nil, fmt.Errorf("create batch: %w", err)
 	}
 	return plans, nil
 }

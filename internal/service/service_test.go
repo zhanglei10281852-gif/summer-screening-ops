@@ -148,6 +148,55 @@ func TestPlanRejectAndInvalidTransitions(t *testing.T) {
 		t.Fatalf("rejected approval err=%v", err)
 	}
 }
+func TestPlanBatchIsAllOrNothing(t *testing.T) {
+	s := setup(t)
+	film := createFilm(t, s)
+	start := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	window := func() domain.WindowInput {
+		return domain.WindowInput{Channel: domain.ChannelCinema, StartsAt: start.Format(time.RFC3339), EndsAt: start.Add(7 * 24 * time.Hour).Format(time.RFC3339), Capacity: 100}
+	}
+	base := domain.CreatePlanInput{FilmID: film.ID, TerritoryID: "territory-cn", PartnerID: "partner-global", TargetDate: time.Now().UTC().Format("2006-01-02"), Windows: []domain.WindowInput{window()}}
+	// Two valid plans against distinct partners, then a third whose target
+	// date is malformed so the whole batch must roll back and leave no rows.
+	inputs := []domain.CreatePlanInput{
+		withKeyPartner(base, "batch-1", "partner-global"),
+		withKeyPartner(base, "batch-2", "partner-east"),
+		{FilmID: film.ID, TerritoryID: "territory-cn", PartnerID: "partner-global", TargetDate: "not-a-date", IdempotencyKey: "batch-3", Windows: []domain.WindowInput{window()}},
+	}
+	if _, err := s.plans.CreateBatch(s.ctx, "user-planner", "request-batch", inputs); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("err=%v", err)
+	}
+	var n int
+	_ = s.plans.Plans.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM release_plans").Scan(&n)
+	if n != 0 {
+		t.Fatalf("expected no committed plans, got %d", n)
+	}
+	var w int
+	_ = s.plans.Plans.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM release_windows").Scan(&w)
+	if w != 0 {
+		t.Fatalf("expected no committed windows, got %d", w)
+	}
+	var j int
+	_ = s.plans.Plans.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM outbox_jobs WHERE kind='plan.created'").Scan(&j)
+	if j != 0 {
+		t.Fatalf("expected no committed jobs, got %d", j)
+	}
+	// A valid batch must persist all plans atomically.
+	allValid := []domain.CreatePlanInput{withKeyPartner(base, "batch-ok-1", "partner-global"), withKeyPartner(base, "batch-ok-2", "partner-east")}
+	plans, err := s.plans.CreateBatch(s.ctx, "user-planner", "request-batch-ok", allValid)
+	if err != nil || len(plans) != 2 {
+		t.Fatalf("plans=%d err=%v", len(plans), err)
+	}
+	_ = s.plans.Plans.DB.QueryRowContext(s.ctx, "SELECT COUNT(*) FROM release_plans").Scan(&n)
+	if n != 2 {
+		t.Fatalf("expected 2 committed plans, got %d", n)
+	}
+}
+func withKeyPartner(in domain.CreatePlanInput, key, partner string) domain.CreatePlanInput {
+	in.IdempotencyKey = key
+	in.PartnerID = partner
+	return in
+}
 func TestPlanGetIncludesWindows(t *testing.T) {
 	s := setup(t)
 	film := createFilm(t, s)

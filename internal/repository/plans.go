@@ -59,31 +59,47 @@ func (r PlanRepo) List(ctx context.Context, status string, limit, offset int) ([
 	}
 	return out, rows.Err()
 }
-func (r PlanRepo) CreateWithRelations(ctx context.Context, p domain.ReleasePlan, actorID, requestID string) error {
-	tx, err := r.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+// persistPlan inserts a release plan together with its windows, audit event and
+// outbox job against an already-open transaction. stamp and index keep the
+// generated audit and outbox identifiers unique across every plan in a batch.
+func persistPlan(ctx context.Context, tx *sql.Tx, p domain.ReleasePlan, actorID, requestID string, stamp int64, index int) error {
 	now := p.CreatedAt.Format(time.RFC3339)
-	if _, err = tx.ExecContext(ctx, "INSERT INTO release_plans(id,film_id,territory_id,partner_id,status,target_date,notes,version,idempotency_key,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", p.ID, p.FilmID, p.TerritoryID, p.PartnerID, p.Status, p.TargetDate.Format("2006-01-02"), p.Notes, p.Version, p.IdempotencyKey, p.CreatedBy, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO release_plans(id,film_id,territory_id,partner_id,status,target_date,notes,version,idempotency_key,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", p.ID, p.FilmID, p.TerritoryID, p.PartnerID, p.Status, p.TargetDate.Format("2006-01-02"), p.Notes, p.Version, p.IdempotencyKey, p.CreatedBy, now, now); err != nil {
 		return fmt.Errorf("insert plan: %w", err)
 	}
 	for _, w := range p.Windows {
-		if _, err = tx.ExecContext(ctx, "INSERT INTO release_windows(id,plan_id,channel,starts_at,ends_at,capacity,state,created_at) VALUES(?,?,?,?,?,?,?,?)", w.ID, p.ID, w.Channel, w.StartsAt.Format(time.RFC3339), w.EndsAt.Format(time.RFC3339), w.Capacity, w.State, w.CreatedAt.Format(time.RFC3339)); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO release_windows(id,plan_id,channel,starts_at,ends_at,capacity,state,created_at) VALUES(?,?,?,?,?,?,?,?)", w.ID, p.ID, w.Channel, w.StartsAt.Format(time.RFC3339), w.EndsAt.Format(time.RFC3339), w.Capacity, w.State, w.CreatedAt.Format(time.RFC3339)); err != nil {
 			return fmt.Errorf("insert window: %w", err)
 		}
 	}
 	before := "{}"
 	after, _ := json.Marshal(p)
-	if _, err = tx.ExecContext(ctx, "INSERT INTO audit_events(id,actor_id,entity_type,entity_id,action,before_json,after_json,request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)", newID("audit"), actorID, "release_plan", p.ID, "created", before, string(after), requestID, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO audit_events(id,actor_id,entity_type,entity_id,action,before_json,after_json,request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)", fmt.Sprintf("audit-%d-%d", stamp, index), actorID, "release_plan", p.ID, "created", before, string(after), requestID, now); err != nil {
 		return fmt.Errorf("insert audit: %w", err)
 	}
 	payload := fmt.Sprintf(`{"plan_id":%q}`, p.ID)
-	if _, err = tx.ExecContext(ctx, "INSERT INTO outbox_jobs(id,kind,payload_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", newID("job"), "plan.created", payload, "pending", now, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO outbox_jobs(id,kind,payload_json,status,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", fmt.Sprintf("job-%d-%d", stamp, index), "plan.created", payload, "pending", now, now, now); err != nil {
 		return fmt.Errorf("insert job: %w", err)
 	}
-	return tx.Commit()
+	return nil
+}
+func (r PlanRepo) CreateWithRelations(ctx context.Context, p domain.ReleasePlan, actorID, requestID string) error {
+	return withTransaction(ctx, r.DB, func(tx *sql.Tx) error {
+		return persistPlan(ctx, tx, p, actorID, requestID, p.CreatedAt.UnixNano(), 0)
+	})
+}
+// CreateBatchWithRelations persists every plan, window, audit event and
+// outbox job in a single transaction so the batch is all-or-nothing: any
+// insert failure rolls back the whole batch and leaves nothing behind.
+func (r PlanRepo) CreateBatchWithRelations(ctx context.Context, plans []domain.ReleasePlan, actorID, requestID string) error {
+	return withTransaction(ctx, r.DB, func(tx *sql.Tx) error {
+		for i, p := range plans {
+			if err := persistPlan(ctx, tx, p, actorID, requestID, p.CreatedAt.UnixNano(), i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func (r PlanRepo) Transition(ctx context.Context, id string, from, to domain.PlanStatus, reviewerID string, version int, requestID string) (domain.ReleasePlan, error) {
 	tx, err := r.DB.BeginTx(ctx, nil)
