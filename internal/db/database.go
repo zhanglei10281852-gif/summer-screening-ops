@@ -59,9 +59,6 @@ func (d *Database) Migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err = d.SQL.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES(?, datetime('now'))", version); err != nil {
-			return fmt.Errorf("record migration %d: %w", version, err)
-		}
 		tx, err := d.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -74,6 +71,14 @@ func (d *Database) Migrate(ctx context.Context) error {
 				tx.Rollback()
 				return fmt.Errorf("migration %d: %w", version, err)
 			}
+		}
+		// Record the version inside the same transaction so a DDL failure
+		// rolls the version back too. Recording it before (or outside) the
+		// transaction left a stale version row on failure: the retried run
+		// skipped the migration while the schema never caught up.
+		if _, err = tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES(?, datetime('now'))", version); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", version, err)
 		}
 		if err = tx.Commit(); err != nil {
 			return err

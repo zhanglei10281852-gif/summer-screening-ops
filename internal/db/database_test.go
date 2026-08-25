@@ -124,6 +124,83 @@ func TestBusyTimeoutConfiguration(t *testing.T) {
 	}
 }
 
+// TestFailedMigrationDoesNotPolluteVersionRecord reproduces the interrupted
+// upgrade hazard: when a migration's DDL fails (e.g. an outbox index naming
+// conflict), the version must not be recorded. Otherwise a retried run skips
+// the migration entirely while the schema stays behind, leaving readiness
+// permanently broken.
+func TestFailedMigrationDoesNotPolluteVersionRecord(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "screening.db")
+
+	// Build a fully migrated baseline, then rewind it to the pre-002 state an
+	// older release would have left behind, plus a stale index whose name
+	// collides with migration 002's CREATE UNIQUE INDEX.
+	first, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, stmt := range []string{
+		`DROP INDEX idx_outbox_delivery_key`,                 // remove 002's real index first
+		`DELETE FROM schema_migrations WHERE version=2`,      // pretend only v1 was ever applied
+		`ALTER TABLE outbox_jobs DROP COLUMN delivery_key`,   // undo 002's column
+		`CREATE INDEX idx_outbox_delivery_key ON outbox_jobs(kind)`, // stale colliding index from the old release
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	// Retry: migration 002 must fail on the name collision ...
+	if retry, err := Open(ctx, path); err == nil {
+		_ = retry.Close()
+		t.Fatal("expected migration 002 to fail on conflicting index")
+	}
+	// ... yet leave no version=2 record, so the schema is not polluted.
+	var recorded int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version=2").Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded != 0 {
+		t.Fatalf("version=2 recorded after failed migration; recorded=%d", recorded)
+	}
+	var cols int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('outbox_jobs') WHERE name='delivery_key'").Scan(&cols); err != nil {
+		t.Fatal(err)
+	}
+	if cols != 0 {
+		t.Fatalf("delivery_key survived failed migration; cols=%d", cols)
+	}
+
+	// Operator clears the collision, then the retry completes the migration.
+	if _, err := conn.ExecContext(ctx, "DROP INDEX idx_outbox_delivery_key"); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("retry after clear failed: %v", err)
+	}
+	defer retry.Close()
+	if err := retry.Ping(ctx); err != nil {
+		t.Fatalf("ready after retry failed: %v", err)
+	}
+	var version int
+	if err := retry.SQL.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("version=%d after retry", version)
+	}
+}
+
 func TestMissingRowUsesSqlNoRows(t *testing.T) {
 	database, ctx := openTest(t)
 	var value string
