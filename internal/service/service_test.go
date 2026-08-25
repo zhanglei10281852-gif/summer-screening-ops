@@ -174,3 +174,27 @@ func TestContextCancellationPropagates(t *testing.T) {
 		t.Fatal("cancelled context succeeded")
 	}
 }
+func TestPlanCreateCanceledAbortsWrite(t *testing.T) {
+	s := setup(t)
+	film := createFilm(t, s)
+	start := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	in := domain.CreatePlanInput{FilmID: film.ID, TerritoryID: "territory-cn", PartnerID: "partner-global", TargetDate: time.Now().UTC().Format("2006-01-02"), Notes: "提前发行协调", IdempotencyKey: "idem-cancel", Windows: []domain.WindowInput{{Channel: domain.ChannelCinema, StartsAt: start.Format(time.RFC3339), EndsAt: start.Add(7 * 24 * time.Hour).Format(time.RFC3339), Capacity: 200}}}
+
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	_, err := s.plans.Create(ctx, "user-planner", "request-cancel", in)
+	if err == nil {
+		t.Fatal("canceled create succeeded")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v want context.Canceled", err)
+	}
+	items, err := s.plans.List(s.ctx, "draft", 100, 0)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("canceled create left draft plans behind: items=%d err=%v", len(items), err)
+	}
+
+	if _, err := s.plans.Create(s.ctx, "user-planner", "request-retry", in); err != nil {
+		t.Fatalf("retry after canceled create failed: %v", err)
+	}
+}

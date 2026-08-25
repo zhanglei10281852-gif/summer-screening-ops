@@ -21,8 +21,10 @@ func (s PlanService) Create(ctx context.Context, actorID, requestID string, in d
 	if in.FilmID == "" || in.TerritoryID == "" || in.PartnerID == "" || in.IdempotencyKey == "" {
 		return domain.ReleasePlan{}, domain.ErrValidation
 	}
-	lookupCtx := context.WithoutCancel(ctx)
-	if _, err := s.Films.Get(lookupCtx, in.FilmID); err != nil {
+	if err := ctx.Err(); err != nil {
+		return domain.ReleasePlan{}, err
+	}
+	if _, err := s.Films.Get(ctx, in.FilmID); err != nil {
 		return domain.ReleasePlan{}, err
 	}
 	target, err := time.Parse("2006-01-02", in.TargetDate)
@@ -42,8 +44,10 @@ func (s PlanService) Create(ctx context.Context, actorID, requestID string, in d
 		}
 		p.Windows = append(p.Windows, domain.Window{ID: fmt.Sprintf("window-%d-%d", now.UnixNano(), i), PlanID: p.ID, Channel: w.Channel, StartsAt: start, EndsAt: end, Capacity: w.Capacity, State: "reserved", CreatedAt: now})
 	}
-	writeCtx := context.WithoutCancel(ctx)
-	if err := s.Plans.CreateWithRelations(writeCtx, p, actorID, requestID); err != nil {
+	if err := ctx.Err(); err != nil {
+		return domain.ReleasePlan{}, err
+	}
+	if err := s.Plans.CreateWithRelations(ctx, p, actorID, requestID); err != nil {
 		return domain.ReleasePlan{}, fmt.Errorf("create plan: %w", err)
 	}
 	return p, nil

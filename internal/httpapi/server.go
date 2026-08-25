@@ -271,6 +271,10 @@ func writeError(w http.ResponseWriter, status int, err error) {
 		code = "not_found"
 	case errors.Is(err, domain.ErrInvalidState):
 		code = "invalid_state"
+	case errors.Is(err, context.Canceled):
+		code = "request_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		code = "request_timeout"
 	}
 	writeJSON(w, status, map[string]string{"code": code, "message": err.Error()})
 }
@@ -286,6 +290,8 @@ func statusFor(err error) int {
 		return 409
 	case errors.Is(err, domain.ErrInvalidState):
 		return 409
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return 499
 	}
 	return 500
 }
