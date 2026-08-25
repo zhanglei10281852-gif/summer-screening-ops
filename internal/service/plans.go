@@ -84,16 +84,14 @@ func (s PlanService) Approve(ctx context.Context, reviewerID, requestID, id stri
 	if p.Status != domain.PlanSubmitted {
 		return p, domain.ErrInvalidState
 	}
+	if approve {
+		if err := s.Plans.ValidateApprovalWindows(ctx, id, time.Now().UTC()); err != nil {
+			return domain.ReleasePlan{}, err
+		}
+	}
 	next := domain.PlanRejected
 	if approve {
 		next = domain.PlanApproved
 	}
-	updated, err := s.Plans.Transition(ctx, id, domain.PlanSubmitted, next, reviewerID, version, requestID)
-	if err != nil {
-		return updated, err
-	}
-	if err := s.Plans.ValidateApprovalWindows(ctx, id, time.Now().UTC()); err != nil {
-		return updated, err
-	}
-	return updated, nil
+	return s.Plans.Transition(ctx, id, domain.PlanSubmitted, next, reviewerID, version, requestID)
 }

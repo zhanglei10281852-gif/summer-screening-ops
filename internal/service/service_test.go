@@ -174,3 +174,48 @@ func TestContextCancellationPropagates(t *testing.T) {
 		t.Fatal("cancelled context succeeded")
 	}
 }
+func TestApproveCancelledWindowsKeepsSubmitted(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	users := repository.UserRepo{DB: database.SQL}
+	if err := users.EnsureDefaults(ctx, identity.HashPassword("summer-pass")); err != nil {
+		t.Fatal(err)
+	}
+	filmRepo := repository.FilmRepo{DB: database.SQL}
+	planRepo := repository.PlanRepo{DB: database.SQL}
+	maint := repository.MaintenanceRepo{DB: database.SQL}
+	s := services{ctx, AuthService{}, FilmService{Films: filmRepo}, PlanService{Plans: planRepo, Films: filmRepo}}
+	film := createFilm(t, s)
+	start := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	p, err := s.plans.Create(ctx, "user-planner", "request-1", domain.CreatePlanInput{FilmID: film.ID, TerritoryID: "territory-cn", PartnerID: "partner-global", TargetDate: time.Now().UTC().Format("2006-01-02"), Notes: "已过期窗口", IdempotencyKey: "idem-cancel", Windows: []domain.WindowInput{{Channel: domain.ChannelCinema, StartsAt: start.Format(time.RFC3339), EndsAt: start.Add(time.Hour).Format(time.RFC3339), Capacity: 200}}})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	if _, err := maint.CancelExpiredWindows(ctx, time.Now().UTC()); err != nil {
+		t.Fatalf("cancel expired windows: %v", err)
+	}
+	submitted, err := s.plans.Submit(ctx, "user-planner", "request-2", p.ID, 1)
+	if err != nil {
+		t.Fatalf("submit plan: %v", err)
+	}
+	if _, err := s.plans.Approve(ctx, "user-reviewer", "request-3", p.ID, submitted.Version, true); !errors.Is(err, domain.ErrInvalidState) {
+		t.Fatalf("expected invalid state, got %v", err)
+	}
+	stayed, err := s.plans.Get(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stayed.Status != domain.PlanSubmitted {
+		t.Fatalf("status mutated to %q, want submitted", stayed.Status)
+	}
+	if stayed.Version != submitted.Version {
+		t.Fatalf("version mutated to %d, want %d", stayed.Version, submitted.Version)
+	}
+	if stayed.ReviewedBy != submitted.ReviewedBy {
+		t.Fatalf("reviewed_by mutated to %q, want %q", stayed.ReviewedBy, submitted.ReviewedBy)
+	}
+}
